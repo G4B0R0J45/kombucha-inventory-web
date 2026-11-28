@@ -11,7 +11,7 @@ import logging
 import os
 from datetime import datetime
 
-from fermentario import (core, FileStorage, InventoryDataError, InventoryService)
+from fermentario import (core, InventoryDataError, InventoryService, open_storage)
 
 # ------------------------------------------------------------
 # LOGGING SETUP (app-level: the modules only ask for loggers)
@@ -742,7 +742,7 @@ def edit_catalog(service):
 # ------------------------------------------------------------
 def main():
     logger.info("=== El Fermentario Inventory System Started ===")
-    service = InventoryService(FileStorage(SCRIPT_DIR))
+    service = InventoryService(open_storage(SCRIPT_DIR))
     try:
         notices = service.load()
     except InventoryDataError as e:

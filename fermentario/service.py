@@ -18,11 +18,40 @@ printing, so each interface can phrase the outcome its own way.
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import wraps
 
 from . import core
 from .storage import StorageError
 
 logger = logging.getLogger(__name__)
+
+
+def _writing(method):
+    """Runs one mutation inside storage.transaction().
+
+    On a shared backend (Postgres) the history is reloaded after the lock
+    is taken and before any rule runs, so two workers cannot both approve
+    an exit against the same stock. File storage keeps its memory: the
+    transaction is only the in-process lock, and reloading would drop a
+    staff name the CLI kept for the session when the disk save failed.
+    """
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.storage.transaction():
+            if getattr(self.storage, "shared", False):
+                self._reload()
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
+def _reading(method):
+    """Reloads before a read on a shared backend. File mode reads memory."""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if getattr(self.storage, "shared", False):
+            self._reload()
+        return method(self, *args, **kwargs)
+    return wrapper
 
 
 @dataclass
@@ -52,6 +81,12 @@ class InventoryService:
         self.catalog = {"flavors": {}, "staff": []}
         self.movements = []
 
+    def _reload(self):
+        """Replaces the in-memory copy with whatever storage has now.
+        Notices are dropped: startup (load) is the only place that shows them."""
+        self.catalog = self.storage.load_catalog()
+        self.movements, _notices = self.storage.load_movements()
+
     # --------------------------------------------------------
     # STARTUP
     # --------------------------------------------------------
@@ -64,6 +99,7 @@ class InventoryService:
         self.movements, notices = self.storage.load_movements()
         return notices
 
+    @_reading
     def consistency_warnings(self):
         """Startup report of problems that are legal in the files but deserve
         attention (previously check_consistency). It never blocks."""
@@ -86,15 +122,18 @@ class InventoryService:
     # --------------------------------------------------------
     # READ OPERATIONS (views)
     # --------------------------------------------------------
+    @_reading
     def stock(self):
         """Current stock derived from the history: (stock, inconsistencies)."""
         return core.compute_stock(self.movements)
 
+    @_reading
     def inventory_rows(self):
         """Inventory ready to render, plus any history inconsistencies."""
         stock, inconsistencies = core.compute_stock(self.movements)
         return core.inventory_rows(self.catalog, stock), inconsistencies
 
+    @_reading
     def history(self, limit=None, flavor_name=None):
         """Movement rows, optionally the last `limit` or filtered by flavor."""
         rows = self.movements
@@ -104,6 +143,7 @@ class InventoryService:
             rows = rows[-limit:]
         return list(rows)
 
+    @_reading
     def find_movement(self, movement_id):
         """Returns the history row with that id, or None."""
         for movement in self.movements:
@@ -111,6 +151,7 @@ class InventoryService:
                 return movement
         return None
 
+    @_reading
     def sales_summary(self):
         """Sales aggregation (every exit counts as a sale), or None."""
         return core.sales_summary(self.movements)
@@ -118,6 +159,7 @@ class InventoryService:
     # --------------------------------------------------------
     # MOVEMENT REGISTRATION
     # --------------------------------------------------------
+    @_writing
     def register_movement(self, staff_name, flavor_name, movement_type,
                           bottle_quantity, lot_number="", note="",
                           new_flavor_minimum=None):
@@ -238,6 +280,7 @@ class InventoryService:
         logger.warning("History corrected: movement %s (%s)", movement_id, action)
         return OpResult(True, "History updated and stock recalculated.")
 
+    @_writing
     def delete_movement(self, movement_id):
         """Deletes one row from the history (after replay validation)."""
         if self.find_movement(movement_id) is None:
@@ -245,6 +288,7 @@ class InventoryService:
         candidate = [m for m in self.movements if m["movement_id"] != movement_id]
         return self._apply_history_change(candidate, movement_id, "deleted")
 
+    @_writing
     def edit_movement(self, movement_id, edited):
         """Replaces one row with `edited` (a complete row dict). The row is
         structurally validated against the rest of the history, then the
@@ -267,6 +311,7 @@ class InventoryService:
     # --------------------------------------------------------
     # CATALOG: FLAVORS
     # --------------------------------------------------------
+    @_writing
     def add_flavor(self, flavor_name, minimum_stock):
         """Adds a flavor to the catalog and persists it (option 5 path).
         Reverted in memory if it cannot be saved."""
@@ -286,9 +331,12 @@ class InventoryService:
         logger.warning("New flavor '%s' created (minimum %d)", flavor_name, minimum_stock)
         return OpResult(True, f"Flavor '{flavor_name}' created.")
 
+    @_writing
     def rename_flavor(self, old_name, new_name):
         """Renames a flavor and propagates the change to the whole history.
-        The history is saved first; the catalog only changes if that succeeds."""
+        The history is saved first; the catalog only changes if that succeeds.
+        On a shared backend both writes are one transaction: if the catalog
+        write fails, memory is restored and the database rolls back."""
         if not new_name:
             return OpResult(False, "Error: new name cannot be empty.")
         if old_name not in self.catalog["flavors"]:
@@ -298,6 +346,8 @@ class InventoryService:
             return OpResult(False, f"Error: that name already exists ('{existing}'); "
                                    "renaming would merge two histories.")
 
+        saved_movements = [dict(movement) for movement in self.movements]
+        saved_flavors = {name: dict(record) for name, record in self.catalog["flavors"].items()}
         candidate = []
         renamed = 0
         for movement in self.movements:
@@ -318,7 +368,11 @@ class InventoryService:
         warning = ""
         try:
             self.storage.save_catalog(self.catalog)
-        except StorageError:
+        except StorageError as e:
+            if getattr(self.storage, "shared", False):
+                self.movements[:] = saved_movements
+                self.catalog["flavors"] = saved_flavors
+                return OpResult(False, f"ERROR: {e}. Rename cancelled: nothing was changed.")
             warning = ("WARNING: the history was renamed but the catalog file was not. "
                        "It will fix itself with the next successful catalog save; "
                        f"if you exit now, rename '{old_name}' to '{new_name}' in "
@@ -328,6 +382,7 @@ class InventoryService:
                               f"({renamed} history rows updated).",
                         {"renamed": renamed, "warning": warning})
 
+    @_writing
     def set_minimum_stock(self, flavor_name, minimum_stock):
         """Updates a flavor's minimum stock. Reverted in memory if it cannot
         be saved. Returns the resulting total and status for that flavor."""
@@ -349,16 +404,21 @@ class InventoryService:
         return OpResult(True, f"Minimum updated. Current total: {total} -> Status: {stock_status}",
                         {"total": total, "stock_status": stock_status})
 
+    @_reading
     def flavor_history_count(self, flavor_name):
         """How many history rows belong to a flavor (the delete warning)."""
         return sum(1 for m in self.movements if m["flavor_name"] == flavor_name)
 
+    @_writing
     def delete_flavor(self, flavor_name):
         """Deletes a flavor and (if any) its history rows. The history is
         saved first; the catalog only changes if that succeeds. The
-        interface is responsible for asking the strong confirmation."""
+        interface is responsible for asking the strong confirmation.
+        On a shared backend a failed catalog write rolls the history back too."""
         if flavor_name not in self.catalog["flavors"]:
             return OpResult(False, f"Error: '{flavor_name}' is not in the catalog.")
+        saved_movements = [dict(movement) for movement in self.movements]
+        saved_flavors = {name: dict(record) for name, record in self.catalog["flavors"].items()}
         related = self.flavor_history_count(flavor_name)
         if related:
             candidate = [m for m in self.movements if m["flavor_name"] != flavor_name]
@@ -372,7 +432,11 @@ class InventoryService:
         warning = ""
         try:
             self.storage.save_catalog(self.catalog)
-        except StorageError:
+        except StorageError as e:
+            if getattr(self.storage, "shared", False):
+                self.movements[:] = saved_movements
+                self.catalog["flavors"] = saved_flavors
+                return OpResult(False, f"ERROR: {e}. Deletion cancelled: nothing was changed.")
             warning = ("WARNING: the flavor's history rows were removed but the catalog file "
                        "was not updated. It will fix itself with the next successful catalog save.")
         logger.warning("Flavor '%s' deleted (%d history rows removed)", flavor_name, related)
@@ -382,6 +446,7 @@ class InventoryService:
     # --------------------------------------------------------
     # CATALOG: STAFF
     # --------------------------------------------------------
+    @_writing
     def add_staff(self, name, keep_in_memory_on_save_failure=False):
         """Adds a staff member. Normally reverted in memory when the save
         fails; the first-run flow keeps the name for the session instead
@@ -403,6 +468,7 @@ class InventoryService:
         logger.info("Staff member '%s' added", name)
         return OpResult(True, f"'{name}' added.")
 
+    @_writing
     def remove_staff(self, index):
         """Removes the staff member at 1-based `index`. Reverted on failure."""
         if not 1 <= index <= len(self.catalog["staff"]):

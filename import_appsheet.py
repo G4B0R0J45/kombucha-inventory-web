@@ -40,7 +40,7 @@ from datetime import datetime
 
 # The whole point of the refactor: the importer speaks the same language as
 # the program instead of re-declaring constants and re-coding the rules.
-from fermentario import core, FileStorage, InventoryDataError, StorageError
+from fermentario import core, InventoryDataError, StorageError, open_storage
 
 # The shared modules log through the 'fermentario' logger. A one-shot CLI
 # tool should stay quiet on stdout, so we swallow those records with a
@@ -290,20 +290,20 @@ def main():
     if len(sys.argv) != 2:
         sys.exit("Usage: python3 import_appsheet.py <appsheet_export.csv>")
 
-    storage = FileStorage(SCRIPT_DIR)
+    storage = open_storage(SCRIPT_DIR)
 
     # Never overwrite an existing history: this is a first-migration tool.
     # Loading through storage also means a CORRUPT existing file is reported
     # precisely (instead of just counted), for free.
     try:
         existing, _ = storage.load_movements()
-    except InventoryDataError as e:
-        sys.exit(f"ERROR: {storage.movements_file} already exists and could not "
-                 f"be validated:\n{e}\nMove or fix it, then run the import again.")
+    except (InventoryDataError, StorageError) as e:
+        sys.exit(f"ERROR: the current history could not be validated:\n{e}\n"
+                 "Move or fix it, then run the import again.")
     if existing:
-        sys.exit(f"ERROR: {storage.movements_file} already has {len(existing)} "
-                 "movement(s). This importer only fills an empty history: "
-                 "rename or back up that file first, then run again.")
+        sys.exit(f"ERROR: the history already has {len(existing)} movement(s). "
+                 "This importer only fills an empty history: "
+                 "rename or back up that file (or use an empty database), then run again.")
 
     print("=== El Fermentario - AppSheet history import ===")
     rows = read_export(sys.argv[1])
@@ -339,8 +339,8 @@ def main():
     # Existing catalog (validated by storage) or a fresh one.
     try:
         catalog = storage.load_catalog()
-    except InventoryDataError as e:
-        sys.exit(f"ERROR: the catalog file exists but could not be used:\n{e}\n"
+    except (InventoryDataError, StorageError) as e:
+        sys.exit(f"ERROR: the catalog could not be used:\n{e}\n"
                  "Move it away and run the import again.")
 
     flavor_names = sorted({m["flavor_name"] for m in movements})
@@ -359,17 +359,21 @@ def main():
     if input("Proceed? (y/n): ").strip().lower() != "y":
         sys.exit("Import cancelled. Nothing was written.")
 
-    # Atomic writes via storage (temp file + os.replace, StorageError on fail).
-    # Movements first: the catalog is derived from them, so if only one write
-    # can happen the source of truth is the one that lands.
+    # Movements and catalog commit together on Postgres. On files each save
+    # is already atomic; movements go first so the source of truth lands
+    # even if the catalog write is the one that fails.
     try:
-        storage.save_movements(movements)
-        storage.save_catalog(catalog)
+        with storage.transaction():
+            storage.save_movements(movements)
+            storage.save_catalog(catalog)
     except StorageError as e:
-        sys.exit(f"ERROR: could not write the data files ({e}). "
-                 "Close Excel if it has them open and run again.")
+        sys.exit(f"ERROR: could not write the history ({e}). "
+                 "Close Excel if it has the files open and run again.")
 
-    print(f"\nDone. {storage.movements_file} and {storage.data_file} were written.")
+    if getattr(storage, "shared", False):
+        print("\nDone. The database was written.")
+    else:
+        print(f"\nDone. {storage.movements_file} and {storage.data_file} were written.")
     print(f"Date range: {movements[0]['date_time'][:10]} to "
           f"{movements[-1]['date_time'][:10]}.")
 

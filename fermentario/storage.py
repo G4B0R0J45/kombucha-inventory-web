@@ -10,14 +10,16 @@ The guarantees are the same as always:
   2. Never hand over data that failed validation (raise InventoryDataError).
   3. Always say exactly what is wrong (exception messages carry the detail).
 
-Swapping this class for one backed by SQLite/PostgreSQL later means the
-service layer and the interfaces do not have to change at all.
+Swapping this class for PgStorage means the service keeps calling these
+methods. Writers also enter transaction(); on files that is only a lock.
 """
 
+import contextlib
 import csv
 import json
 import logging
 import os
+import threading
 
 from . import core
 
@@ -37,11 +39,29 @@ class StorageError(Exception):
 class FileStorage:
     """Catalog + movement history stored as files next to the program.
     `base_dir` makes the storage relocatable — which is also what lets the
-    test suite run against a temporary directory instead of the real data."""
+    test suite run against a temporary directory instead of the real data.
+
+    `shared` is False: one process owns the files, and the service keeps
+    them in memory. Tests that simulate two workers set it True so each
+    call reloads. Cross-process safety is PgStorage, not this class.
+    """
+
+    shared = False
 
     def __init__(self, base_dir):
         self.data_file = os.path.join(base_dir, "inventory_data.json")
         self.movements_file = os.path.join(base_dir, "movements.csv")
+        # Re-entrant: one request may call a service method that calls another.
+        self._lock = threading.RLock()
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """In-process writer lock. Holds no database transaction; each save
+        still hits disk immediately, and the service rolls memory back if a
+        save raises. The lock is what keeps two threads from appending two
+        exits against the same stock."""
+        with self._lock:
+            yield
 
     # --------------------------------------------------------
     # CATALOG (flavors + staff)

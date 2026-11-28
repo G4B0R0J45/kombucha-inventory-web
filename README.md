@@ -64,14 +64,28 @@ python3 inventory_cli.py
 python3 import_appsheet.py Movimientos.csv
 ```
 
-The API, the CLI and the importer all read/write the same `movements.csv`
-and `inventory_data.json` at the project root, so a movement registered in
-one is visible in the others. Point them elsewhere with the
-`FERMENTARIO_DATA_DIR` environment variable.
+The API, the CLI and the importer all read and write the same history.
+Without configuration that is `movements.csv` and `inventory_data.json` in
+the project directory. Point the files elsewhere with `FERMENTARIO_DATA_DIR`.
 
-> **Single worker for now.** The service keeps the history in memory, so run
-> one worker (the default). Several workers would each hold their own copy and
-> drift apart — which is exactly what the hosted-database milestone fixes.
+**Postgres (optional):** set `FERMENTARIO_DATABASE_URL` and every interface
+uses the database instead of the files. The history is still the source of
+truth — stock is not a column. Each write takes one advisory lock, reloads
+the history, and commits catalog and movements together. Copy an existing
+file history once:
+
+```bash
+FERMENTARIO_DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/fermentario \
+  python3 migrate_to_postgres.py
+```
+
+The script refuses to overwrite a database that already has movements.
+`--force` replaces them. Several API workers are safe against Postgres.
+Against the CSV, keep one worker.
+
+> **Login is not part of this step.** Staff names are still chosen in the
+> app. The database does not identify the person; it only stores the name
+> the request already sent.
 
 ## API reference
 
@@ -173,6 +187,6 @@ cert with `mkcert` and run
 3. ✅ **Wrap the service layer in a local FastAPI app (this milestone).**
 4. ✅ **Responsive web frontend (PWA) with QR scanning via the phone camera
    (this milestone).**
-5. ⬜ Migrate storage from CSV/JSON to a hosted database (Supabase / PostgreSQL)
-   for safe concurrent multi-user access, with login (which also signs each
-   movement automatically).
+5. ✅ **Postgres storage** behind `FERMENTARIO_DATABASE_URL` (same service,
+   advisory lock, one-shot copy from the files). Login, which would sign
+   each movement, is still open.
